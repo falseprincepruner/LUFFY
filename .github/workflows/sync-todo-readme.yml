@@ -1,0 +1,122 @@
+name: Sync README TODO list
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  sync-todo:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout dev
+        uses: actions/checkout@v4
+        with:
+          ref: dev
+          fetch-depth: 0
+
+      - name: Restore README baseline from main
+        run: git checkout origin/main -- README.md
+
+      - name: Update TODO entries for changed Python files
+        shell: python3 {0}
+        run: |
+          import pathlib
+          import re
+          import subprocess
+
+          root = pathlib.Path(".")
+          readme = root / "README.md"
+          text = readme.read_text(encoding="utf-8")
+
+          changed_raw = subprocess.check_output(
+              ["git", "diff", "--name-only", "origin/main...origin/dev"],
+              text=True,
+          )
+          changed = [path for path in changed_raw.splitlines() if path.endswith(".py")]
+          print("Changed Python files:", changed)
+
+          entry_re = re.compile(
+              r"^- \[ \] \*\*(?P<path>[^:]+):(?P<line>\d+)\*\* - (?P<desc>.*)$"
+          )
+          lines = text.splitlines()
+          title = "### 📝 Complete TODO List"
+          start = next(i for i, line in enumerate(lines) if line.strip() == title)
+          end = next(
+              i
+              for i in range(start + 1, len(lines))
+              if lines[i].startswith("## ")
+          )
+
+          entries = []
+          for line in lines[start + 1:end]:
+              match = entry_re.match(line)
+              if match:
+                  entries.append(
+                      {
+                          "path": match.group("path"),
+                          "line": int(match.group("line")),
+                          "desc": match.group("desc"),
+                      }
+                  )
+
+          changed_set = set(changed)
+          entries = [entry for entry in entries if entry["path"] not in changed_set]
+
+          todo_re = re.compile(
+              r"#\s*TODO\s*(?:\((?P<author>[^)]*)\))?\s*:?\s*(?P<text>.*)$"
+          )
+          for rel_path in changed:
+              source_path = root / rel_path
+              if not source_path.is_file():
+                  print("Missing changed file:", rel_path)
+                  continue
+
+              for line_number, source_line in enumerate(
+                  source_path.read_text(encoding="utf-8").splitlines(), 1
+              ):
+                  match = todo_re.search(source_line)
+                  if not match:
+                      continue
+
+                  author = match.group("author")
+                  description = match.group("text").strip()
+                  if author:
+                      description = f"({author}) {description}".strip()
+
+                  entries.append(
+                      {
+                          "path": rel_path,
+                          "line": line_number,
+                          "desc": description,
+                      }
+                  )
+
+          entries.sort(key=lambda entry: (entry["path"], entry["line"]))
+          new_entries = [
+              f"- [ ] **{entry['path']}:{entry['line']}** - {entry['desc']}"
+              for entry in entries
+          ]
+
+          new_lines = (
+              lines[: start + 1]
+              + [""]
+              + new_entries
+              + [""]
+              + lines[end:]
+          )
+          readme.write_text("\n".join(new_lines) + "\n", encoding="utf-8")
+          print(f"Updated README with {len(new_entries)} TODO entries")
+
+      - name: Commit README update
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add README.md
+          if git diff --cached --quiet; then
+            echo "README.md already up to date"
+          else
+            git commit -m "docs: sync TODO list with dev implementations"
+            git push origin dev
+          fi
